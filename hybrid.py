@@ -50,16 +50,7 @@ def setup_collections(name: str, client: MilvusClient) -> MilvusClient:
     schema.add_field("content", DataType.VARCHAR, max_length=65535, enable_analyzer=True, enable_match=True)
     schema.add_field("dense", DataType.FLOAT_VECTOR, dim=DENSE_DIM)
     schema.add_field("sparse", DataType.SPARSE_FLOAT_VECTOR)
-    schema.add_function(Function(
-        name="bm25",
-        function_type=FunctionType.BM25,
-        input_field_names=["content"],
-        output_field_names=["sparse"],
-    ))
 
-    # Create collection without indexes first, then add each index sequentially.
-    # On Windows, passing both indexes to create_collection triggers simultaneous
-    # manifest writes that conflict (WinError 183).
     client.create_collection(name, schema=schema)
 
     sparse_params = client.prepare_index_params()
@@ -67,8 +58,8 @@ def setup_collections(name: str, client: MilvusClient) -> MilvusClient:
         field_name="sparse",
         index_name=f"{name}_sparse_index",
         index_type="SPARSE_INVERTED_INDEX",
-        metric_type="BM25",
-        params={"inverted_index_algo": "DAAT_MAXSCORE"},
+        metric_type="IP",
+        params={},
     )
     client.create_index(name, sparse_params)
 
@@ -89,6 +80,7 @@ def insert_documents(client: MilvusClient, text_documents: list, table_documents
         {
             "content": doc["content"],
             "dense": doc["embedding"]["dense"],
+            "sparse": _sparse_to_dict(doc["embedding"]["sparse"]),
             "year": int(doc["year"]),
             "quarter": doc["quarter"],
             "ticker": doc["ticker"],
@@ -100,6 +92,7 @@ def insert_documents(client: MilvusClient, text_documents: list, table_documents
         {
             "content": json.dumps(doc["content"], ensure_ascii=False) if isinstance(doc["content"], (dict, list)) else str(doc["content"]),
             "dense": doc["embedding"]["dense"],
+            "sparse": _sparse_to_dict(doc["embedding"]["sparse"]),
             "year": int(doc["year"]),
             "quarter": doc["quarter"],
             "ticker": doc["ticker"],
@@ -153,12 +146,20 @@ def perform_search(client: MilvusClient, query_text: str, collection_name: str, 
         collection_name=collection_name,
         reqs=[request_1, request_2],
         ranker=ranker,
-        limit=top_k
+        limit=top_k,
+        output_fields=["content", "year", "quarter", "ticker"],
     )
-    for hits in res:
-        print("TopK results:")
-        for hit in hits:
-            print(hit)
+
+    hits = res[0] if res else []
+
+    # Sort by year desc then quarter desc (Q4 > Q3 > Q2 > Q1 sorts correctly as strings).
+    hits.sort(
+        key=lambda h: (
+            h.get("entity", {}).get("year", 0) if isinstance(h, dict) else h.entity.get("year", 0),
+            h.get("entity", {}).get("quarter", "") if isinstance(h, dict) else h.entity.get("quarter", ""),
+        ),
+        reverse=True,
+    )
 
     return hits
 
@@ -178,7 +179,15 @@ if __name__ == "__main__":
 
     # text_documents, table_documents = create_embedding()
     # insert_documents(client, text_documents, table_documents)
+    # client.load_collection("text_chunks")
+    perform_search(client, "What was Apple's revenue in Q1 2023?", "table_chunks", top_k=5)
 
-    perform_search(client, "What was Apple's revenue in Q1 2023?", "text_chunks", top_k=5)
+    # res = client.query(
+    #     collection_name="text_chunks",
+    #     filter="id >= 0", 
+    #     output_fields=["id", "content"]
+    # )
+    # client.release_collection("text_chunks")
+    # print(res)
 
 
